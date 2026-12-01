@@ -1,6 +1,7 @@
 package org.jenkinsci.plugins.workflow.support.steps.input;
 
 import com.cloudbees.plugins.credentials.CredentialsParameterValue;
+import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.builds.CredentialsParameterBinder;
 import hudson.AbortException;
 import hudson.FilePath;
@@ -424,6 +425,7 @@ public class InputStepExecution extends AbstractStepExecutionImpl implements Mod
         Map<String, Object> mapResult = new HashMap<String, Object>();
         List<ParameterDefinition> defs = input.getParameters();
         Set<ParameterValue> vals = new HashSet<>(defs.size());
+        Run<?, ?> run = getRun();
 
         Object params = request.getSubmittedForm().get("parameter");
         if (params!=null) {
@@ -443,12 +445,14 @@ public class InputStepExecution extends AbstractStepExecutionImpl implements Mod
                 if (v == null) {
                     continue;
                 }
+                if (v instanceof CredentialsParameterValue) {
+                    checkCredentialsUse(run, (CredentialsParameterValue) v);
+                }
                 vals.add(v);
                 mapResult.put(name, convert(name, v));
             }
         }
 
-        Run<?, ?> run = getRun();
         CredentialsParameterBinder binder = CredentialsParameterBinder.getOrCreate(run);
         String userId = Jenkins.getAuthentication2().getName();
         for (ParameterValue val : vals) {
@@ -468,6 +472,18 @@ public class InputStepExecution extends AbstractStepExecutionImpl implements Mod
             return null;
         } else {
             return mapResult;
+        }
+    }
+
+    /**
+     * Settling an input does not imply being allowed to use the jobs credentials.
+     */
+    private void checkCredentialsUse(Run<?, ?> run, CredentialsParameterValue value) {
+        if (value.isDefaultValue()) {
+            return;
+        }
+        if (!run.getParent().hasPermission(CredentialsProvider.USE_ITEM)) {
+            throw new Failure("You do not have permission to use the credentials selected for '" + value.getName() + "'.");
         }
     }
 

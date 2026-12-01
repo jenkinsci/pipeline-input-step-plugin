@@ -31,6 +31,7 @@ import com.cloudbees.plugins.credentials.CredentialsScope;
 import com.cloudbees.plugins.credentials.domains.Domain;
 import org.htmlunit.ElementNotFoundException;
 import org.htmlunit.HttpMethod;
+import org.htmlunit.Page;
 import org.htmlunit.WebRequest;
 import org.htmlunit.html.HtmlAnchor;
 import org.htmlunit.html.HtmlElement;
@@ -38,7 +39,9 @@ import org.htmlunit.html.HtmlElementUtil;
 import org.htmlunit.html.HtmlFileInput;
 import org.htmlunit.html.HtmlForm;
 import org.htmlunit.html.HtmlPage;
+import org.htmlunit.util.NameValuePair;
 import com.google.common.base.Predicate;
+import hudson.model.Action;
 import hudson.model.BooleanParameterDefinition;
 import hudson.model.Cause;
 import hudson.model.CauseAction;
@@ -78,6 +81,8 @@ import org.jvnet.hudson.test.Issue;
 import org.jvnet.hudson.test.JenkinsMatchers;
 import org.jvnet.hudson.test.JenkinsRule;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -601,6 +606,217 @@ public class InputStepTest {
         JenkinsRule.WebClient wc = j.createWebClient();
         wc.getPage(new WebRequest(wc.createCrumbedUrl("job/p/1/input/9edfbbe09847e1bfee4f8d2b0abfd1c3/proceedEmpty"), HttpMethod.POST));
         j.assertBuildStatusSuccess(j.waitForCompletion(b));
+    }
+
+    @Issue("SECURITY-3715")
+    @Test
+    public void credentialsParameterNeedsUsePermission() throws Exception {
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                // alice can configure the job so she may use its credentials
+                .grant(Jenkins.READ, Job.READ, Job.BUILD, Job.CONFIGURE).everywhere().to("alice")
+                // bob may only submit the input
+                .grant(Jenkins.READ, Job.READ, Job.BUILD).everywhere().to("bob"));
+        registerGlobalSecret("allowedId", "allowed secret");
+        registerGlobalSecret("forbiddenId", "forbidden secret");
+
+        WorkflowJob p = j.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition("node {\n" +
+                "  def chosen = input id: 'InputX', message: 'Select a credential', parameters: [\n" +
+                "    credentials(credentialType: '" + StringCredentialsImpl.class.getName() + "', defaultValue: 'allowedId', description: '', name: 'chosen', required: true)\n" +
+                "  ]\n" +
+                "  withCredentials([string(credentialsId: chosen, variable: 'secret')]) {\n" +
+                "    if (secret != 'allowed secret') {\n" +
+                "      error 'wrong credentials'\n" +
+                "    }\n" +
+                "  }\n" +
+                "}", true));
+        WorkflowRun b = startCredentialsInput(p);
+
+        // bob may settle the input but not swap in credentials he may not use
+        Page rejected = submitCredentialsAs("bob", b, "forbiddenId");
+        assertThat(rejected.getWebResponse().getStatusCode(), not(200));
+        assertThat(rejected.getWebResponse().getContentAsString(), containsString(NO_PERMISSION));
+        assertEquals(1, b.getAction(InputAction.class).getExecutions().size());
+
+        // the credentials chosen in the pipeline are still accepted
+        submitCredentialsAs("bob", b, "allowedId");
+        j.assertBuildStatusSuccess(j.waitForCompletion(b));
+    }
+
+    @Issue("SECURITY-3715")
+    @Test
+    public void namedSubmitterWithoutBuildPermissionMayOnlyTakeTheDefault() throws Exception {
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                // alice builds the job and may use its credentials
+                .grant(Jenkins.READ, Job.READ, Job.BUILD, Job.CONFIGURE).everywhere().to("alice")
+                // read only. He can settle the gate only because he is the named submitter
+                .grant(Jenkins.READ, Job.READ).everywhere().to("bob"));
+        registerGlobalSecret("allowedId", "allowed secret");
+        registerGlobalSecret("forbiddenId", PRIVILEGED_SECRET);
+
+        WorkflowJob p = j.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition("node {\n" +
+                "  def chosen = input id: 'InputX', message: 'Select a credential', submitter: 'bob', parameters: [\n" +
+                "    credentials(credentialType: '" + StringCredentialsImpl.class.getName() + "', defaultValue: 'allowedId', description: '', name: 'chosen', required: true)\n" +
+                "  ]\n" +
+                "  withCredentials([string(credentialsId: chosen, variable: 'secret')]) {\n" +
+                "    if (secret == '" + PRIVILEGED_SECRET + "') {\n" +
+                "      echo '" + LEAKED + "'\n" +
+                "    }\n" +
+                "  }\n" +
+                "}", true));
+        WorkflowRun b = startAs(p, "alice");
+
+        // no UseItem and no UseOwn so he may not substitute anything
+        Page rejected = submitCredentialsAs("bob", b, "forbiddenId");
+        assertThat(rejected.getWebResponse().getStatusCode(), not(200));
+        assertEquals(1, b.getAction(InputAction.class).getExecutions().size());
+
+        // he can still accept what the pipeline selected
+        assertEquals(200, submitCredentialsAs("bob", b, "allowedId").getWebResponse().getStatusCode());
+        j.assertBuildStatusSuccess(j.waitForCompletion(b));
+        assertThat(JenkinsRule.getLog(b), not(containsString(LEAKED)));
+    }
+
+    @Issue("SECURITY-3715")
+    @Test
+    public void credentialsParameterSelectionNeedsUseItem() throws Exception {
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                // Job/Configure implies Credentials/UseItem
+                .grant(Jenkins.READ, Job.READ, Job.BUILD, Job.CONFIGURE).everywhere().to("alice")
+                .grant(Jenkins.READ, Job.READ, Job.BUILD).everywhere().to("bob"));
+        registerGlobalSecret("allowedId", "allowed secret");
+        registerGlobalSecret("otherId", "other secret");
+        String bobOwnId = registerUserSecret(User.getById("bob", true), "bob secret");
+
+        WorkflowJob p = j.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition(
+                "def chosen = input id: 'InputX', message: 'Select a credential', parameters: [\n" +
+                "  credentials(credentialType: '" + StringCredentialsImpl.class.getName() + "', defaultValue: 'allowedId', description: '', name: 'chosen', required: true)\n" +
+                "]\n" +
+                "echo 'chosen=' + chosen", true));
+
+        // alice holds UseItem so she may pick another credentials
+        WorkflowRun b1 = startCredentialsInput(p);
+        assertEquals(200, submitCredentialsAs("alice", b1, "otherId").getWebResponse().getStatusCode());
+        j.assertBuildStatusSuccess(j.waitForCompletion(b1));
+        j.assertLogContains("chosen=otherId", b1);
+
+        // bob lacks UseItem so even his own credentials are refused
+        WorkflowRun b2 = startCredentialsInput(p);
+        Page rejected = submitCredentialsAs("bob", b2, bobOwnId);
+        assertThat(rejected.getWebResponse().getStatusCode(), not(200));
+        assertThat(rejected.getWebResponse().getContentAsString(), containsString(NO_PERMISSION));
+        b2.doStop();
+        j.assertBuildStatus(Result.ABORTED, j.waitForCompletion(b2));
+    }
+
+    @Issue("SECURITY-3715")
+    @Test
+    public void credentialsParameterRejectsLaterInputParameterName() throws Exception {
+        j.jenkins.setSecurityRealm(j.createDummySecurityRealm());
+        j.jenkins.setAuthorizationStrategy(new MockAuthorizationStrategy()
+                .grant(Jenkins.READ, Job.READ, Job.BUILD, Job.CONFIGURE).everywhere().to("alice")
+                .grant(Jenkins.READ, Job.READ, Job.BUILD).everywhere().to("bob"));
+        registerGlobalSecret("privilegedId", PRIVILEGED_SECRET);
+        // bob owns a credentials named after the parameter of the next input
+        registerUserSecret(User.getById("bob", true), "SECOND", "bob secret");
+
+        String type = StringCredentialsImpl.class.getName();
+        WorkflowJob p = j.createProject(WorkflowJob.class, "p");
+        p.setDefinition(new CpsFlowDefinition("node {\n" +
+                "  def first = input id: 'Input1', message: 'first', parameters: [credentials(credentialType: '" + type
+                    + "', defaultValue: '', description: '', name: 'FIRST', required: true)]\n" +
+                "  input id: 'Input2', message: 'second', parameters: [credentials(credentialType: '" + type
+                    + "', defaultValue: '', description: '', name: 'SECOND', required: true)]\n" +
+                "  withCredentials([string(credentialsId: first, variable: 'secret')]) {\n" +
+                "    if (secret == '" + PRIVILEGED_SECRET + "') {\n" +
+                "      echo '" + LEAKED + "'\n" +
+                "    }\n" +
+                "  }\n" +
+                "}", true));
+        WorkflowRun b = startAs(p, "alice");
+
+        // the id would later resolve through the binding alice creates so bob may not submit it
+        Page rejected = submitOneCredential(b, "bob", "Input1", "FIRST", "SECOND");
+        assertThat(rejected.getWebResponse().getStatusCode(), not(200));
+        assertThat(rejected.getWebResponse().getContentAsString(), containsString(NO_PERMISSION));
+        b.doStop();
+        j.assertBuildStatus(Result.ABORTED, j.waitForCompletion(b));
+        assertThat(JenkinsRule.getLog(b), not(containsString(LEAKED)));
+    }
+
+    private static final String PRIVILEGED_SECRET = "privileged secret";
+    private static final String LEAKED = "used credentials the submitter may not use";
+    private static final String NO_PERMISSION = "You do not have permission to use the credentials";
+
+    /** Starts the build as the given user so they become the triggerer. */
+    private WorkflowRun startAs(WorkflowJob p, String username, Action... extra) throws Exception {
+        QueueTaskFuture<WorkflowRun> future;
+        try (ACLContext ignored = ACL.as(User.getById(username, true))) {
+            // build the cause inside the impersonation so it records the user
+            List<Action> actions = new ArrayList<>();
+            actions.add(new CauseAction(new Cause.UserIdCause()));
+            actions.addAll(List.of(extra));
+            future = p.scheduleBuild2(0, actions.toArray(new Action[0]));
+        }
+        WorkflowRun b = future.waitForStart();
+        j.waitForMessage("Input requested", b);
+        return b;
+    }
+
+    private Page submitOneCredential(WorkflowRun run, String username, String inputName, String parameterName,
+            String credentialsId) throws Exception {
+        JenkinsRule.WebClient wc = j.createWebClient();
+        wc.login(username);
+        wc.getOptions().setThrowExceptionOnFailingStatusCode(false);
+        String inputId = run.getAction(InputAction.class).getExecution(inputName).getId();
+        WebRequest request = new WebRequest(wc.createCrumbedUrl(run.getUrl() + "input/" + inputId + "/submit"), HttpMethod.POST);
+        request.setRequestParameters(List.of(
+                new NameValuePair("proceed", "Proceed"),
+                new NameValuePair("json", "{\"parameter\": {\"name\": \"" + parameterName + "\", \"value\": \"" + credentialsId + "\"}}")));
+        return wc.getPage(request);
+    }
+
+
+
+
+    private WorkflowRun startCredentialsInput(WorkflowJob p) throws Exception {
+        WorkflowRun b = p.scheduleBuild2(0).waitForStart();
+        j.waitForMessage("Input requested", b);
+        return b;
+    }
+
+    private Page submitCredentialsAs(String username, WorkflowRun run, String credentialsId) throws Exception {
+        JenkinsRule.WebClient wc = j.createWebClient();
+        wc.login(username);
+        wc.getOptions().setThrowExceptionOnFailingStatusCode(false);
+        String inputId = run.getAction(InputAction.class).getExecution("InputX").getId();
+        return proceedWithCredentials(wc, run, inputId, credentialsId);
+    }
+
+    private Page proceedWithCredentials(JenkinsRule.WebClient wc, WorkflowRun run, String inputId, String credentialsId) throws Exception {
+        WebRequest request = new WebRequest(wc.createCrumbedUrl(run.getUrl() + "input/" + inputId + "/submit"), HttpMethod.POST);
+        request.setRequestParameters(List.of(
+                new NameValuePair("proceed", "Proceed"),
+                new NameValuePair("json", "{\"parameter\": {\"name\": \"chosen\", \"value\": \"" + credentialsId + "\"}}")));
+        return wc.getPage(request);
+    }
+
+
+    private static void registerUserSecret(User user, String credentialsId, String value) throws IOException {
+        try (ACLContext ignored = ACL.as(user)) {
+            CredentialsProvider.lookupStores(user).iterator().next().addCredentials(Domain.global(),
+                    new StringCredentialsImpl(CredentialsScope.USER, credentialsId, null, Secret.fromString(value)));
+        }
+    }
+
+    private void registerGlobalSecret(String credentialsId, String value) throws IOException {
+        CredentialsProvider.lookupStores(j.jenkins).iterator().next().addCredentials(Domain.global(),
+                new StringCredentialsImpl(CredentialsScope.GLOBAL, credentialsId, null, Secret.fromString(value)));
     }
 
     private void selectUserCredentials(JenkinsRule.WebClient wc, WorkflowRun run, CpsFlowExecution execution, String credentialsId, String username, String inputId) throws Exception {
