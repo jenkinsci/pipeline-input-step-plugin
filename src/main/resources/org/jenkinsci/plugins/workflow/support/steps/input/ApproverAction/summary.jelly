@@ -24,8 +24,12 @@ THE SOFTWARE.
 -->
 
 <?jelly escape-by-default='true'?>
- <j:jelly xmlns:j="jelly:core" xmlns:t="/lib/hudson">
-   <t:summary icon="orange-square.png">
-        ${%approved_by_user(it.userId, it.userName, rootURL)}.
-   </t:summary>
- </j:jelly>
+<j:jelly xmlns:j="jelly:core" xmlns:t="/lib/hudson" xmlns:l="/lib/layout">
+  <!-- The new build page shows approvers as a detail, see ApproversDetail -->
+  <l:userExperimentalFlag var="newBuildPage" flagClassName="jenkins.model.experimentalflags.NewBuildPageUserExperimentalFlag"/>
+  <j:if test="${!newBuildPage}">
+    <t:summary icon="orange-square.png">
+      ${%approved_by_user(it.userId, it.userName, rootURL)}.
+    </t:summary>
+  </j:if>
+</j:jelly>
