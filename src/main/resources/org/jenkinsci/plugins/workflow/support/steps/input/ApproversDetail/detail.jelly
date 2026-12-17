@@ -1,0 +1,49 @@
+<?jelly escape-by-default='true'?>
+<j:jelly xmlns:j="jelly:core" xmlns:l="/lib/layout">
+  <j:choose>
+    <j:when test="${it.approvers.size() == 1}">
+      <j:set var="approver" value="${it.approvers.get(0)}" />
+      <j:choose>
+        <j:when test="${approver.url != null}">
+          <a href="${rootURL + '/' + approver.url}" class="jenkins-details__item">
+            <div class="jenkins-details__item__icon">
+              <l:icon src="${approver.avatar}" class="jenkins-avatar" />
+            </div>
+            <span>${it.displayName}</span>
+          </a>
+        </j:when>
+        <j:otherwise>
+          <div class="jenkins-details__item">
+            <div class="jenkins-details__item__icon">
+              <l:icon src="${it.iconClassName}" />
+            </div>
+            <span>${it.displayName}</span>
+          </div>
+        </j:otherwise>
+      </j:choose>
+    </j:when>
+    <j:otherwise>
+      <l:dialog title="${it.displayName}">
+        <ul style="list-style-type: none; margin: 0; padding: 0;">
+          <j:forEach var="approver" items="${it.approvers}">
+            <li>
+              <j:choose>
+                <j:when test="${approver.url != null}">
+                  <a href="${rootURL + '/' + approver.url}">${approver.displayName}</a>
+                </j:when>
+                <j:otherwise>${approver.displayName}</j:otherwise>
+              </j:choose>
+            </li>
+          </j:forEach>
+        </ul>
+      </l:dialog>
+
+      <button class="jenkins-details__item" type="button" data-type="dialog-opener" data-dialog-id="${dialogId}">
+        <div class="jenkins-details__item__icon">
+          <l:icon src="${it.iconClassName}" />
+        </div>
+        <span>${it.displayName}</span>
+      </button>
+    </j:otherwise>
+  </j:choose>
+</j:jelly>
